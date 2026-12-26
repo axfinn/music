@@ -6,6 +6,7 @@ import { useAdmin } from './composables/useAdmin.js'
 import { useAuth } from './composables/useAuth.js'
 import { loadSite, onSiteChange, setDocumentTitle, siteInfo } from './site.js'
 import SupportDialog from './components/SupportDialog.vue'
+import FestivalLayer from './festival/FestivalLayer.vue'
 import { useSupportNudge, supportSnooze, supportDisable } from './composables/useSupportNudge.js'
 
 const route = useRoute()
@@ -125,6 +126,14 @@ onMounted(() => {
 
 <template>
   <div class="app" :class="{ 'app--immersive': fullscreen }">
+    <!--
+      节日氛围层：Canvas 粒子 + 节日横幅，全站共享。
+      自身 z-index:5 —— 介于页面普通流内容(0)与顶栏(30)/播放面板(40)之间，
+      所以粒子只出现在页面留白处，不糊顶栏、不挡播放控件；Element Plus 弹层 2000+ 天然在上层。
+      层级细节见 src/festival/FestivalLayer.vue 文件头。
+    -->
+    <FestivalLayer />
+
     <header v-if="!immersive" class="app-bar">
       <RouterLink class="app-brand" to="/music" :title="site.tagline">
         <span class="app-brand-mark">♪</span>
