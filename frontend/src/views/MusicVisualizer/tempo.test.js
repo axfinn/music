@@ -1,7 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import {
-  estimateBpm, classifyTempo, tempoFromOnsets, createTempoDetector,
-} from './tempo.js'
+import { estimateBpm, classifyTempo, tempoFromOnsets } from './tempo.js'
 
 /** 按固定 BPM 造一串拍点(秒) */
 function beats(bpm, count, start = 0) {
@@ -57,23 +55,5 @@ describe('节奏检测', () => {
     expect(classifyTempo(NaN, 1)).toBe('')
     expect(classifyTempo(140, 0.99)).toBe('fast')
     expect(classifyTempo(140, 0.1)).toBe('') // 置信度不足不判断
-  })
-})
-
-describe('节奏检测器', () => {
-  it('没有分析器时安全降级', () => {
-    const d = createTempoDetector({ getAnalyser: () => null })
-    const s = d.sample(0.12)
-    expect(s.tempo).toBe('')
-    expect(s.bpm).toBe(0)
-    d.reset()
-  })
-
-  it('reset 清空历史', () => {
-    const d = createTempoDetector({ getAnalyser: () => null })
-    d.sample(0.12)
-    d.reset()
-    expect(d.state.beats).toBe(0)
-    expect(d.state.tempo).toBe('')
   })
 })

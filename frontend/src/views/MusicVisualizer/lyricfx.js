@@ -18,11 +18,12 @@
 // MilkDrop 画面主色;不再用 additive + 柔光晕(那会在亮预设上过曝成一团白,
 // 和有机流动的 MilkDrop 格格不入)。字小、幅度小、节奏慢,是画面的注解。
 //
-// 节奏来源:直接读 useMediaPlayer 的 AnalyserNode(只读,不影响 engine 的 drive),
-// 没频谱时退化成 BPM 合成拍子,和 drive.js 同样的兜底思路。
+// 节奏来源:beat.js 的共享检测器(只读 AnalyserNode,不影响 engine 的 drive)。
+// 没频谱时不再合成假拍 —— 拍点就是 0,字只做常时呼吸,宁可不跳也不跳错拍。
 
 import * as THREE from 'three'
 import { getLyricStyle } from './lyricStyles.js'
+import { createBeatDetector } from './beat.js'
 
 const TAU = Math.PI * 2
 const FONT_STACK = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
@@ -33,9 +34,86 @@ const FOV = 46
 const CAP = 14000
 const CAP_MOBILE = 6200
 
-// 歌词块 / 歌名块在画面里的高度(世界单位,1 单位 = 一个字高)
+// 歌词块 / 歌名块的默认中心高度(世界单位,1 单位 = 一个字高)
 const LYRIC_Y = 0.44
 const TITLE_Y = 0.28
+
+// 歌词能占的安全区(占视口的比例):w 是宽、h 是高、y 是块中心的纵向位置。
+// 只按宽度缩放是不够的 —— 超长歌词会折成五六行,高度一路顶出屏幕,用户只看到
+// 中间那一两行(2026-11-25 修)。手机底部还有播放控件,所以中心抬高、高度收窄。
+const SAFE = {
+  mobile: { w: 0.80, h: 0.44, y: 0.72 },
+  desktop: { w: 0.56, h: 0.52, y: LYRIC_Y },
+}
+
+// 折行时用的行高倍数,必须和 buildGlyph 里的 LH 一致
+const LINE_HEIGHT = 1.28
+
+// 一行歌词最多收几个字。旧值 34 会把长句(歌词库里有 50~100 字的行)直接砍掉后半截,
+// 用户看到的是半句话;折行 + 高度兜底之后,60 字也能整块塞进安全区。
+const MAX_LINE_CHARS = 60
+
+/**
+ * 一行字怎么排。宽度决定每行能放几个字,高度决定总共能放几行,两者互相拉扯:
+ * 字放大 → 每行字少、行数多;字缩小 → 每行字多、行数少。
+ * 取"整块高度刚好塞进可用高度"的最大字号,这样宽和高都用上,字最大。
+ *
+ * 用二分而不是解析解:每行字数按字宽向下取整,行数对字号是阶梯函数,
+ * 解析解会在两个台阶之间来回跳(实测英文长句因此多折一行、每行只剩一个词)。
+ *
+ * @param {{units:number, chars:number, width:number, height:number, lineHeight?:number}} p
+ *        units: 整行宽(以字高为单位,中文≈字数、英文≈0.5×字符数)
+ * @returns {number} 每行字数;0 = 不用折行
+ */
+export function fitPerLine({ units, chars, width, height, lineHeight = LINE_HEIGHT }) {
+  const n = Math.max(0, Math.round(chars))
+  if (n <= 1 || !(units > 0) || !(width > 0) || !(height > 0)) return 0
+  // 字号为 1 时整行就放得下,别为了"填满高度"把短句拆碎
+  if (units <= width) return 0
+
+  const charW = units / n            // 单字平均宽(字高倍数)
+  const perAt = s => Math.max(1, Math.min(n, Math.floor(width / s / charW)))
+  const rowsAt = s => Math.ceil(n / perAt(s))
+
+  let lo = 0.02
+  let hi = 1
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2
+    if (rowsAt(mid) * lineHeight * mid <= height) lo = mid
+    else hi = mid
+  }
+  let per = perAt(lo)
+  if (per >= n) return 0
+  // 折行是为了把字放大。只大一点点就别折了 —— 三个字拆成"2/1"比整行缩小更难看
+  const single = Math.min(1, width / units)
+  if (lo < single * 1.2) return 0
+  // 每行至少两个字:一个字一行的竖排比小字更难读(整句只有一个字时才放行)
+  per = Math.max(per, Math.min(2, n))
+  return per < n ? per : 0
+}
+
+/**
+ * 把超长的一句折成多行(用 '\n' 连接,交给 buildGlyph 按显式换行采样)。
+ *
+ * 中文按每行字数均分;英文按词均分 —— 英文一行只放得下 9 个字符时,
+ * 按字符数贪心会碎成"每行一个单词"的一列(2026-11-25 修),按词分才成句。
+ */
+export function wrapLyric(text, per) {
+  const src = String(text || '').replace(/\s+/g, ' ').trim()
+  const chars = [...src]
+  if (per <= 0 || chars.length <= per) return src
+  const rows = Math.ceil(chars.length / per)
+  const words = src.split(' ').filter(Boolean)
+  const out = []
+  if (words.length > 1) {
+    const perRow = Math.ceil(words.length / rows)
+    for (let i = 0; i < words.length; i += perRow) out.push(words.slice(i, i + perRow).join(' '))
+    return out.join('\n')
+  }
+  const perRow = Math.ceil(chars.length / rows)
+  for (let i = 0; i < chars.length; i += perRow) out.push(chars.slice(i, i + perRow).join(''))
+  return out.join('\n')
+}
 
 // 拼歌名的节拍编排。以前 IDLE 只有 10 拍,十几秒就炸开重组一次,像坏掉的循环动画;
 // 现在默认拉到 ~40 拍(约半分钟)才偶尔点缀一次,歌词绝大多数时间是稳定可读的主角。
@@ -193,10 +271,12 @@ const VERT = /* glsl */ `
       float sn2 = sin(spin);
       local.xy = mat2(cs2, -sn2, sn2, cs2) * local.xy;
     } else if (uStyle > 4.5 && uStyle < 5.5) {
-      // ── 漩涡 ── 真正用上第三维：每个字绕自己的字心沿 y 轴缓慢翻转，
-      // 粒子沿字形轮廓螺旋流动；拍点把一层粒子沿 z 轴抛向观众再吸回。
-      // 字的骨架保留（只是翻转，不炸散），所以歌词始终读得出来。
-      float spinY = uTime * (0.5 + uBass * 0.45) + ch * 1.3;
+      // ── 漩涡 ── 第三维用于「侧摆」而不是整圈翻转。
+      // 2026-11-24 修：原来 spinY 随 uTime 无限增长(0.5~0.95rad/s)，字几秒就翻到
+      // 侧面(压成一条线)再翻过去(镜像反字)，每个字相位还不同 → 整行此起彼伏翻滚，
+      // 既晕又读不出。改成绕字心的小角度摆动(±0.2~0.34rad≈±19°)，永远不翻面，字
+      // 始终正着；ch 错相位保留漩涡的错落感，但不再天旋地转。
+      float spinY = sin(uTime * 0.85 + ch * 0.8) * (0.2 + uBass * 0.14);
       float cy = cos(spinY);
       float sy = sin(spinY);
       vec2 xz = mat2(cy, -sy, sy, cy) * local.xz;
@@ -204,21 +284,23 @@ const VERT = /* glsl */ `
       local.z = xz.y;
 
       float r2 = length(local.xy);
-      float phase = uTime * 2.0 + r2 * 6.0 + ch * 0.6 - uBeat * 1.4;
+      float phase = uTime * 1.2 + r2 * 6.0 + ch * 0.6 - uBeat * 1.0;
       vec2 dir2 = r2 > 0.0001 ? local.xy / r2 : vec2(0.0);
-      local.xy += dir2 * sin(phase) * (0.018 + uBass * 0.035);
+      local.xy += dir2 * sin(phase) * (0.014 + uBass * 0.026);
 
       float dtb4 = uTime - uBeatTime;
-      float jet = dtb4 > 0.0 ? exp(-dtb4 * 2.6) * uBeat : 0.0;
-      local.z += jet * (fract(aRand * 23.7) - 0.35) * 1.1;
+      float jet = dtb4 > 0.0 ? exp(-dtb4 * 3.2) * uBeat : 0.0;
+      local.z += jet * (fract(aRand * 23.7) - 0.35) * 0.7;
     } else if (uStyle > 5.5 && uStyle < 6.5) {
       // ── 丝绸波 ── 相位跟每个字的世界 x 走，波就从左往右流，不是整行齐步上下。
       // z 轴起伏最大，配合透视相机有真实的前后层次；字的切线方向再扭一下，像布被卷起。
       float wx = c.x + local.x;
-      float phase2 = wx * 1.6 - uTime * 2.6;
-      local.z += sin(phase2) * (0.26 + uBass * 0.34);
-      local.y += sin(wx * 1.15 - uTime * 2.0) * (0.055 + uBass * 0.07);
-      float tilt = cos(phase2) * 0.26;
+      // 2026-11-24 放缓：波速 2.6→1.5、z 幅度上限 0.6→0.36 字高、扭转 0.26→0.16，
+      // 波还是从左往右流，但不再前后穿梭得让人眼晕。
+      float phase2 = wx * 1.6 - uTime * 1.5;
+      local.z += sin(phase2) * (0.16 + uBass * 0.2);
+      local.y += sin(wx * 1.15 - uTime * 1.2) * (0.04 + uBass * 0.05);
+      float tilt = cos(phase2) * 0.16;
       float ct = cos(tilt);
       float st = sin(tilt);
       vec2 yz = mat2(ct, -st, st, ct) * local.yz;
@@ -226,23 +308,25 @@ const VERT = /* glsl */ `
       local.z = yz.y;
       // 拍点：一道冲击波从左扫到右（用平方而不是 pow，避开负底数未定义）
       float dtb5 = uTime - uBeatTime;
-      float head = dtb5 * 5.0 - 3.0;
+      float head = dtb5 * 3.0 - 2.2;
       float dd = (wx - head) * 0.9;
       float sweep = dtb5 > 0.0 ? exp(-dd * dd) * uBeat : 0.0;
-      local.z += sweep * 0.55;
+      local.z += sweep * 0.38;
     } else if (uStyle > 6.5) {
       // ── 心跳 ── 一次拍点打出「咚—哒」双峰，字从字心径向胀开 + 沿 z 轴弹出，
       // 再被弹力吸回。比爆炸克制，却比逐字轻跳更有冲击。
       float dtb6 = uTime - uBeatTime;
-      float thump = dtb6 > 0.0 ? exp(-dtb6 * 7.5) * sin(dtb6 * 17.0) : 0.0;
-      float e = dtb6 - 0.17;
-      float echo = e > 0.0 ? exp(-e * 10.0) * sin(e * 22.0) * 0.55 : 0.0;
+      // 2026-11-24 放缓：抖动频率 17/22→10.5/13.5rad、衰减放慢，z 弹出 0.83→0.52 字高。
+      // 保留「咚—哒」双峰的个性，但从急促弹跳变成绵柔搏动。
+      float thump = dtb6 > 0.0 ? exp(-dtb6 * 5.0) * sin(dtb6 * 10.5) : 0.0;
+      float e = dtb6 - 0.2;
+      float echo = e > 0.0 ? exp(-e * 6.5) * sin(e * 13.5) * 0.5 : 0.0;
       float pump = (thump + echo) * (0.4 + uBeat * 0.6);
       // 没拍点（暂停/静音）时留一点常时的错峰呼吸，字不会变成死的正点阵
-      pump += sin(uTime * 1.9 + ch * 1.6) * 0.045 * (1.0 - uBeat);
+      pump += sin(uTime * 1.5 + ch * 1.4) * 0.04 * (1.0 - uBeat);
       vec2 dir3 = length(local.xy) > 0.0001 ? normalize(local.xy) : vec2(cos(ph), sin(ph));
-      local.xy += dir3 * pump * (0.09 + fract(aRand * 31.7) * 0.12);
-      local.z += pump * (0.28 + fract(aRand * 7.3) * 0.55);
+      local.xy += dir3 * pump * (0.08 + fract(aRand * 31.7) * 0.1);
+      local.z += pump * (0.18 + fract(aRand * 7.3) * 0.34);
     }
 
     vec3 pos = c + local;
@@ -294,55 +378,77 @@ const FRAG = /* glsl */ `
 // 文字 → 点云
 // ─────────────────────────────────────────────────────────────
 /**
- * 把一行字采样成点云。perLine > 0 且超长时自动折行 ——
- * 手机竖屏一行塞不下 12 个字,硬塞的话字高只剩 30px,糊成一条虚线。
+ * 把一行字采样成点云。带 '\n' 的文本按显式换行(页面那边已经折好行);
+ * 否则 perLine > 0 且超长时自动折行 —— 手机竖屏一行塞不下 12 个字,
+ * 硬塞的话字高只剩 30px,糊成一条虚线。
  *
  * @returns {null | {pos, center, charT, tint, count, width, height}}
  */
-function buildGlyph(raw, { fontSize = 132, gap = 3, tracking = 0.1, maxChars = 30, maxPoints = 4000, perLine = 0 } = {}) {
-  const text = String(raw || '').replace(/\s+/g, ' ').trim()
-  if (!text) return null
+function buildGlyph(raw, {
+  fontSize = 132, gap = 3, tracking = 0.1, maxChars = 30, maxPoints = 4000, perLine = 0,
+} = {}) {
+  // 显式换行(页面已经折好的行)先拆开;逐行归一化空白,空行丢掉
+  const srcLines = String(raw || '').split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  if (!srcLines.length) return null
 
-  const all = [...text].slice(0, maxChars)
   const fs = fontSize
   const track = fs * tracking
 
   const base = document.createElement('canvas').getContext('2d')
   base.font = `700 ${fs}px ${FONT_STACK}`
 
-  // 折行。中文按字数均分(12 字 3 行 = 4/4/4,不会出现 5/5/2);
-  // 带空格的(英文)必须按单词断,不然会出现 "Let's go part / y party all n" 这种断词。
   let lines
-  if (perLine > 0 && all.length > perLine) {
-    if (all.includes(' ')) {
-      // 按空格切成"词 + 尾随空格",贪心塞行,超宽就换行
-      const words = []
-      let w = ''
-      for (const ch of all) {
-        w += ch
-        if (ch === ' ') { words.push(w); w = '' }
-      }
-      if (w) words.push(w)
-      lines = []
-      let cur = ''
-      for (const word of words) {
-        if (cur && cur.length + word.length > perLine) {
-          lines.push([...cur.replace(/\s+$/, '')])
-          cur = word
-        } else {
-          cur += word
-        }
-      }
-      if (cur.replace(/\s+$/, '')) lines.push([...cur.replace(/\s+$/, '')])
-    } else {
-      const rows = Math.ceil(all.length / perLine)
-      const per = Math.ceil(all.length / rows)
-      lines = []
-      for (let i = 0; i < all.length; i += per) lines.push(all.slice(i, i + per))
+  let all
+  if (srcLines.length > 1) {
+    // 已折好的行:不再二次折行,只保留总字数兜底
+    let budget = maxChars
+    lines = []
+    for (const l of srcLines) {
+      const cs = [...l].slice(0, Math.max(0, budget))
+      if (!cs.length) break
+      lines.push(cs)
+      budget -= cs.length
+      if (budget <= 0) break
     }
   } else {
-    lines = [all]
+    all = [...srcLines[0]].slice(0, maxChars)
+    // 折行。中文按字数均分(12 字 3 行 = 4/4/4,不会出现 5/5/2);
+    // 带空格的(英文)必须按单词断,不然会出现 "Let's go part / y party all n" 这种断词。
+    if (perLine > 0 && all.length > perLine) {
+      if (all.includes(' ')) {
+        // 按空格切成"词 + 尾随空格",贪心塞行,超过每行字数就换行
+        const words = []
+        let w = ''
+        for (const ch of all) {
+          w += ch
+          if (ch === ' ') { words.push(w); w = '' }
+        }
+        if (w) words.push(w)
+        lines = []
+        let cur = ''
+        for (const word of words) {
+          if (cur && cur.length + word.length > perLine) {
+            lines.push([...cur.replace(/\s+$/, '')])
+            cur = word
+          } else {
+            cur += word
+          }
+        }
+        if (cur.replace(/\s+$/, '')) lines.push([...cur.replace(/\s+$/, '')])
+      } else {
+        const rows = Math.ceil(all.length / perLine)
+        const per = Math.ceil(all.length / rows)
+        lines = []
+        for (let i = 0; i < all.length; i += per) lines.push(all.slice(i, i + per))
+      }
+    } else {
+      lines = [all]
+    }
   }
+  all = lines.flat()
+  if (!all.length) return null
 
   const offsets = []
   let acc = 0
@@ -699,12 +805,10 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
     return s.id
   }
 
-  // ── 频谱 ──
-  let bins = new Uint8Array(512)
-  const bassHistory = []
-  let beatCooldown = 0
-  let synthPhase = 0
-  let beatPulse = 0
+  // ── 频谱 / 拍点 ──
+  // 判定逻辑全在 beat.js(LAB 场景、重力字块、页面级 UI 共用同一套),
+  // 这里只负责把「命中一拍」翻译成自己的编排事件。
+  const detector = createBeatDetector({ getAnalyser, isPlaying })
   let beatTime = -10
   let beatCount = 0
 
@@ -762,62 +866,12 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
   }
 
   function readLevels(dt) {
-    const an = getAnalyser?.()
-    let bass = 0
-    let high = 0
-    let live = true
-
-    if (an) {
-      if (bins.length !== an.frequencyBinCount) bins = new Uint8Array(an.frequencyBinCount)
-      an.getByteFrequencyData(bins)
-      const n = bins.length
-      const binHz = 22050 / n
-      const at = hz => Math.max(2, Math.min(n - 1, Math.round(hz / binHz)))
-      const b0 = at(160)
-      const h0 = at(2400)
-      const h1 = Math.max(h0 + 1, at(9000))
-      let lo = 0
-      for (let i = 1; i < b0; i++) lo += bins[i]
-      bass = lo / Math.max(1, b0 - 1) / 255
-      let hi = 0
-      for (let i = h0; i < h1; i++) hi += bins[i]
-      high = hi / Math.max(1, h1 - h0) / 255
-      if (bass <= 0.004 && high <= 0.004) bass = -1 // 有分析器但没信号 → 走合成
-    } else {
-      bass = -1
-    }
-
-    if (bass < 0) {
-      live = false
-      // 兜底:96BPM 合成拍子,画面不会因为拿不到频谱就死掉
-      synthPhase += dt * (96 / 60)
-      if (isPlaying()) {
-        const env = Math.pow(1 - (synthPhase % 1), 2.6)
-        bass = 0.26 + env * 0.5
-        high = 0.12 + env * 0.1
-      } else {
-        bass = 0.1
-        high = 0.05
-      }
-    }
-
-    // 瞬态检测:低频显著越过近 40 帧均值 → 一拍
-    beatCooldown = Math.max(0, beatCooldown - dt)
-    bassHistory.push(bass)
-    if (bassHistory.length > 40) bassHistory.shift()
-    let avg = 0
-    for (const v of bassHistory) avg += v
-    avg /= bassHistory.length
-    if (beatCooldown === 0 && bass > 0.2 && bass > avg * 1.22 && bass - avg > 0.03) {
-      // 合成拍子(无频谱)只给半个力度:兜底的鼓点本来就是匀速的
-      beatPulse = Math.max(beatPulse, live ? 1 : 0.55)
+    const s = detector.update(dt)
+    if (s.hit) {
       beatTime = elapsed
-      beatCooldown = 0.24
-      onBeat()
+      onBeat()   // onBeat 内部维护 beatCount 与拼歌名的编排推进
     }
-    beatPulse = Math.max(0, beatPulse - dt * 1.9)
-
-    return { bass: Math.min(1, bass), high: Math.min(1, high) }
+    return { bass: s.levels.bass, high: s.levels.high, beat: s.beat }
   }
 
   // ── 指针视差 ──
@@ -833,16 +887,22 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
   let scaleL = 1
   let scaleT = 1
 
-  function fitScales() {
+  // 两块字能占的区域(世界单位)。字只占画面中间一块,四周留给 MilkDrop 发挥;
+  // 高度这一项是给超长歌词兜底的:折成多行时按高度收,整块不会顶出屏幕。
+  const safe = isMobile ? SAFE.mobile : SAFE.desktop
+
+  function viewMetrics() {
     const visH = 2 * camera.position.z * Math.tan((FOV * Math.PI) / 360)
     const visW = visH * camera.aspect
-    // 字只占画面中间一块(不再铺满),四周留给 MilkDrop 的画面发挥
-    const usableL = visW * (isMobile ? 0.76 : 0.5)
-    const usableT = visW * (isMobile ? 0.74 : 0.58)
+    return { W: visW * safe.w, H: visH * safe.h, TW: visW * (isMobile ? 0.74 : 0.58) }
+  }
+
+  function fitScales() {
+    const { W, H, TW } = viewMetrics()
     const L = field.lyric
     const T = field.title
-    const nextL = L ? Math.min(1, usableL / L.width) : scaleL
-    const nextT = T ? Math.min(isMobile ? 1.25 : 1.65, usableT / T.width) : scaleT
+    const nextL = L ? Math.min(1, W / L.width, H / L.height) : scaleL
+    const nextT = T ? Math.min(isMobile ? 1.25 : 1.65, TW / T.width, H / T.height) : scaleT
     if (Math.abs(nextL - scaleL) < 0.004 && Math.abs(nextT - scaleT) < 0.004 && field.dataCount) return
     scaleL = nextL
     scaleT = nextT
@@ -850,7 +910,7 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
   }
 
   function repaint() {
-    field.apply(scaleL, scaleT, LYRIC_Y, TITLE_Y)
+    field.apply(scaleL, scaleT, safe.y, TITLE_Y)
   }
 
   function frame(now) {
@@ -867,7 +927,7 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
     }
     fresh = Math.min(1, fresh + dt * 2.6)
 
-    const { bass, high } = readLevels(dt)
+    const { bass, high, beat } = readLevels(dt)
 
     pointer.x += (pointer.tx - pointer.x) * Math.min(1, dt * 3.5)
     pointer.y += (pointer.ty - pointer.y) * Math.min(1, dt * 3.5)
@@ -898,7 +958,7 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
     const u = field.shared
     u.uTime.value = elapsed
     u.uBeatTime.value = beatTime
-    u.uBeat.value = beatPulse
+    u.uBeat.value = beat
     u.uMorph.value = morph
     u.uFresh.value = fresh
     u.uBass.value = bass
@@ -907,36 +967,29 @@ export function createLyricFx({ container, getAnalyser, isPlaying = () => false,
     renderer.render(scene, camera)
   }
 
-  // 屏幕上这块字能占多宽(世界单位)
-  function availableWidth() {
-    const visH = 2 * camera.position.z * Math.tan((FOV * Math.PI) / 360)
-    return visH * camera.aspect * (isMobile ? 0.76 : 0.5)
-  }
-
-  // 一行放不下就折行:按"折行后每个字至少还有 0.55 单位高"反推每行字数。
-  // 竖屏 390px 上 12 个字硬排一行,字高只剩 30px,实际看不清。
-  // 中文每行最多几个字:横向排更多的话,整行缩放会把字压小(缩放上限是 1),
-  // 12 个字挤一行只有 0.67 字高,不如折两行来得大。
-  const MAX_CJK_PER_LINE = isMobile ? 4 : 7
+  // 一行放不下就折行,折几行交给 fitPerLine 按"可用宽 × 可用高"求最优。
+  // 只按宽度算行数会让长句折出五六行,整块高度顶出屏幕(旧 bug)。
   function perLineFor(text) {
     const chars = [...text]
     if (!chars.length) return 0
-    // 按真实字宽估「至少几行才不超宽」,再按行数均分字数 ——
-    // 只按字数猜会把英文(字宽只有中文一半)折成 "that" 单独一行这种孤儿行
-    const rows = Math.max(1, Math.ceil(measureUnits(text) / availableWidth()))
-    let per = Math.ceil(chars.length / rows)
-    if (!text.includes(' ')) per = Math.min(per, MAX_CJK_PER_LINE)
-    return per < chars.length ? per : 0 // 0 = 不折
+    const { W, H } = viewMetrics()
+    // units 用真实字宽:英文只有中文一半宽,只按字数猜会折出孤儿行
+    return fitPerLine({ units: measureUnits(text), chars: chars.length, width: W, height: H })
   }
 
   let lastLine = ''
   let lastPerLine = -1
 
-  function applyLine(text) {
-    lastLine = text || ''
-    lastPerLine = perLineFor(lastLine)
-    field.setLyric(buildGlyph(lastLine, {
-      gap: 3, tracking: 0.12, maxChars: 34, maxPoints: cap, perLine: lastPerLine,
+  function applyLine(raw) {
+    // 超长行(歌词库里真有 60~100 字的行)收在 MAX_LINE_CHARS,末尾加省略号告诉用户还有
+    const chars = [...(raw || '')]
+    const clipped = chars.length > MAX_LINE_CHARS
+      ? `${chars.slice(0, MAX_LINE_CHARS - 1).join('')}…`
+      : (raw || '')
+    lastLine = clipped
+    lastPerLine = perLineFor(clipped)
+    field.setLyric(buildGlyph(wrapLyric(clipped, lastPerLine), {
+      gap: 3, tracking: 0.12, maxChars: MAX_LINE_CHARS, maxPoints: cap, perLine: 0,
     }))
     scaleL = 1
     repaint()

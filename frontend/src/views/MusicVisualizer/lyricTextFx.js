@@ -52,7 +52,11 @@ function injectStyle() {
   max-width: 100%; font-size: clamp(28px, 5.8vw, 74px); font-weight: 700;
   line-height: 1.32; letter-spacing: 0.02em;
   filter: drop-shadow(0 3px 18px rgba(0, 0, 0, 0.45));
+  /* 超长句(歌词库里 40~60 字的行不少)靠折行显示完整内容,不截断 */
+  white-space: normal; text-wrap: balance; overflow-wrap: break-word;
 }
+/* 字多的时候把字号收一档:60 字还用 74px 会占掉大半屏 */
+.ly-text-current.as-long { font-size: clamp(20px, 3.6vw, 46px); line-height: 1.28; }
 .ly-text-ch {
   display: inline-block; white-space: pre; transform-origin: 50% 78%;
   background: linear-gradient(100deg, var(--ly-a), var(--ly-b) 46%, var(--ly-c));
@@ -81,7 +85,8 @@ function injectStyle() {
 .ly-text-line {
   max-width: 100%; padding: 1px 8px;
   font-size: clamp(15px, 2.1vw, 26px); font-weight: 500; line-height: 1.75;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  /* 段落模式下超长句折行显示,不再用省略号把后半句吞掉 */
+  white-space: normal; text-wrap: balance; overflow-wrap: break-word;
   color: rgba(255, 255, 255, 0.42);
   opacity: var(--ly-op, 1);
   transition: opacity 0.42s ease, transform 0.42s ease, color 0.42s ease;
@@ -313,6 +318,8 @@ export function createLyricTextFx({ container, getAnalyser, styleId = 'bounce', 
       frag.appendChild(title)
       const cur = document.createElement('div')
       cur.className = 'ly-text-current'
+      // 长句收一档字号,否则折出来的行会占满整屏
+      if ([...lineText].length > 16) cur.classList.add('as-long')
       cur.appendChild(charsNode(lineText))
       frag.appendChild(cur)
     } else {

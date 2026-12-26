@@ -371,10 +371,18 @@ export async function createMilkdropEngine({ container, getAudioContext, getAnal
     }
   }
 
+  // 接音频必须幂等且能自愈:
+  //   getAnalyser() 在 AudioContext 还没 running 时返回 null(冷启动 / 直接打开本页 /
+  //   Safari 的 interrupted 都算)。以前只在创建引擎和 start() 时各调一次,一旦那时
+  //   ctx 还是 suspended 就永久失败 —— 之后用户点播放、ctx 变 running,也没有任何人
+  //   再调 connectAudio,画面就只剩预设自带的形变,完全不跟声音。
+  //   现在挂在每帧的开头重试(接上后 audioLinked 短路,零开销)。
+  let audioLinked = false
   function connectAudio() {
+    if (audioLinked) return
     const analyser = getAnalyser()
     if (analyser && viz) {
-      try { viz.connectAudio(analyser) } catch {}
+      try { viz.connectAudio(analyser); audioLinked = true } catch {}
     }
   }
   connectAudio()
@@ -418,6 +426,7 @@ export async function createMilkdropEngine({ container, getAudioContext, getAnal
   function frame() {
     if (!running) return
     raf = requestAnimationFrame(frame)
+    connectAudio()   // AudioContext 一 running 就自动接上,不依赖某个回调被调到
     try {
       // 不要传 elapsedTime: butterchurn 内部要自己累计 lastTime,
       // 传了就不会更新, 长时间播放会和真实时间脱节

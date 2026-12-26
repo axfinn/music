@@ -1,26 +1,25 @@
-// 节奏检测 —— 给「随机歌词特效」判断这首歌是快歌还是慢歌。
+// 节奏估计 —— 给「随机歌词特效」判断这首歌是快歌还是慢歌。
 //
 // 为什么自己写:
 //   歌词特效的随机池要按节奏收窄(快歌抽跳动/心跳/弹幕,慢歌抽星轨/丝绸波/段落),
 //   只需要一个粗粒度 fast/slow 标签,不需要精确 BPM。引入 Web Audio 节拍库
-//   (web-audio-beat-detector 等)要整段解码音频,代价太大;这里从现成的
-//   AnalyserNode 低频能量做瞬态检测,每 100~150ms 采一次即可,零额外上下文。
+//   (web-audio-beat-detector 等)要整段解码音频,代价太大;这里只要一串 onset 时间戳。
+//
+// 职责边界(2026-11-25 收窄):
+//   本文件只保留**纯函数**(从拍点序列估 BPM / 分快慢)。
+//   采样拍点这件事统一由 beat.js 的 createBeatDetector 做 —— 以前这里还有第二套
+//   采样器(120ms 定时器 + 自己的阈值),和 drive.js 各写一遍、判断还不一样。
+//   现在页面直接读 beat detector 的 bpm/confidence。
 //
 // 思路:
-//   1. 取低频(≤180Hz)能量,和最近 ~3.6s 的均值比,越过阈值且过了冷却 → 一个 onset;
-//   2. onset 间隔落在 0.25~1.25s(48~240BPM)的才算拍,取中位数得 BPM;
-//   3. 把 BPM 折进 76~168 的常用区间,消掉半拍/双倍误判;
-//   4. 间隔数量 + 离散度给置信度,不够稳就返回 tempo=''(随机走全池)。
+//   1. onset 间隔落在 0.25~1.25s(48~240BPM)的才算拍,取中位数得 BPM;
+//   2. 把 BPM 折进 48~240,消掉半拍/双倍误判;
+//   3. 间隔数量 + 离散度给置信度,不够稳就返回 tempo=''(随机走全池)。
 //
-// 纯函数 estimateBpm / classifyTempo 单独导出,便于 vitest 用合成拍点测。
-// 检测器本身不碰 rAF:页面用一个只在「播放中 + 随机模式」才跑的定时器喂 sample(dt)。
+// 纯函数单独导出,便于 vitest 用合成拍点测。
 
-const MIN_GAP = 0.26          // 两个 onset 的最小间隔(s),短于此是同一个鼓点的余波
 const MIN_INTERVAL = 0.25     // 有效拍间隔下限(240BPM)
 const MAX_INTERVAL = 1.25     // 有效拍间隔上限(48BPM)
-const MAX_ONSETS = 20
-const WINDOW = 14             // 只保留最近 14s 的 onset,切歌/变速后不会被旧拍拖住
-const HIST = 36               // 低频能量滑动窗口(按 100ms 采样 ≈ 3.6s)
 // 折回边界必须和有效间隔区间对齐(60/1.25=48, 60/0.25=240),否则会把
 // 72BPM 这种真实慢歌(间隔 0.83s,本来完全有效)翻倍成 144 的快歌。
 const BPM_MIN = 48
@@ -69,67 +68,4 @@ export function classifyTempo(bpm, confidence = 1) {
 export function tempoFromOnsets(times) {
   const { bpm, confidence } = estimateBpm(times)
   return { bpm, confidence, tempo: classifyTempo(bpm, confidence) }
-}
-
-/**
- * @param {{getAnalyser: () => AnalyserNode|null|undefined}} opts
- */
-export function createTempoDetector({ getAnalyser } = {}) {
-  let bins = null
-  let energy = []
-  let onsets = []
-  let t = 0
-  let lastOnset = -10
-  let state = { bpm: 0, confidence: 0, tempo: '', beats: 0 }
-
-  function reset() {
-    energy = []
-    onsets = []
-    t = 0
-    lastOnset = -10
-    state = { bpm: 0, confidence: 0, tempo: '', beats: 0 }
-  }
-
-  /** 每 ~100ms 调一次;dt 是距上次采样的秒数。返回当前节奏状态。 */
-  function sample(dt) {
-    const an = getAnalyser?.()
-    const step = Math.min(Math.max(Number(dt) > 0 ? dt : 0.1, 0.001), 0.2)
-    t += step
-    if (!an) return state
-
-    if (!bins || bins.length !== an.frequencyBinCount) bins = new Uint8Array(an.frequencyBinCount)
-    an.getByteFrequencyData(bins)
-    // binHz ≈ 22050 / frequencyBinCount;取 ≤180Hz 的均值当低频能量
-    const binHz = 22050 / bins.length
-    const hi = Math.max(2, Math.min(bins.length, Math.round(180 / binHz)))
-    let sum = 0
-    for (let i = 1; i < hi; i++) sum += bins[i]
-    const bass = sum / Math.max(1, hi - 1) / 255
-
-    energy.push(bass)
-    if (energy.length > HIST) energy.shift()
-    let avg = 0
-    for (const v of energy) avg += v
-    avg /= energy.length
-
-    // 瞬态:低频明显高于近期均值 + 过了冷却 → 记一拍
-    if (bass > 0.06 && bass > avg * 1.3 && t - lastOnset >= MIN_GAP) {
-      lastOnset = t
-      onsets.push(t)
-      if (onsets.length > MAX_ONSETS) onsets.shift()
-      const est = estimateBpm(onsets)
-      state = {
-        bpm: est.bpm,
-        confidence: est.confidence,
-        tempo: classifyTempo(est.bpm, est.confidence),
-        beats: onsets.length,
-      }
-    }
-    // 淘汰过期 onset,变速后不会被旧拍拖住
-    while (onsets.length && t - onsets[0] > WINDOW) onsets.shift()
-
-    return state
-  }
-
-  return { sample, reset, get state() { return state } }
 }

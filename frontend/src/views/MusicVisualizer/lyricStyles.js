@@ -21,7 +21,7 @@ export const MAX_PARTICLE_STYLE = 7
 
 // particles 的 style: 传给 shader 的 uStyle,uniform 分支,所有顶点走同一条路径。
 //   0 经典 / 1 涟漪 / 2 落沙(自由落体) / 3 星轨 / 4 爆炸
-//   5 漩涡(3D 翻转 + 螺旋) / 6 丝绸波(行波 + 纵深) / 7 心跳(双拍纵深脉冲)
+//   5 漩涡(3D 侧摆 + 螺旋) / 6 丝绸波(行波 + 纵深) / 7 心跳(双拍纵深脉冲)
 // pointSize/opacity/arc/sway: 手感差异,切换时直接写 uniform。
 // idleBeats: 拼歌名点缀的间隔(拍)。落沙/爆炸有自己的编排,给 0 表示不拼歌名。
 // text 的 effect: 文字层用的动画类型(bounce / paragraph / marquee)。
@@ -106,7 +106,7 @@ export const LYRIC_STYLES = [
   {
     id: 'vortex',
     label: '漩涡',
-    hint: '字沿 3D 轨迹翻转，粒子绕轮廓螺旋流动，鼓点向屏幕喷出',
+    hint: '字在 3D 空间里轻轻侧摆，粒子绕轮廓螺旋流动，鼓点向屏幕喷出',
     renderer: 'particles',
     style: 5,
     pointSize: 0.05,

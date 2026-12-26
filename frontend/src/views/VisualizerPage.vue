@@ -313,7 +313,8 @@ import {
   LYRIC_STYLES, RANDOM_STYLE_ID, getLyricStyle, nextLyricStyle,
   normalizeLyricStyle, resolveLyricStyle,
 } from './MusicVisualizer/lyricStyles.js'
-import { createTempoDetector } from './MusicVisualizer/tempo.js'
+import { classifyTempo } from './MusicVisualizer/tempo.js'
+import { createBeatDetector } from './MusicVisualizer/beat.js'
 import PresetBrowser from './MusicVisualizer/PresetBrowser.vue'
 import DjConsole from './MusicVisualizer/DjConsole.vue'
 
@@ -454,6 +455,41 @@ let resizeObserver = null
 let idleTimer = null
 let autoTimer = 0
 let pageActive = true
+
+// ── 页面级节拍总线 ─────────────────────────────────────────
+// MilkDrop(默认)模式下页面里没有任何 three 引擎 —— drive 只在 LAB 里创建,所以 Vue 层
+// 以前完全拿不到节拍:标题、封面、进度点、播放键全是死物,只有画面自己在动。
+// 这里常驻一个检测器,30fps 读一次,把 --beat / --bass 写到根节点交给 CSS。
+// 判据来自 beat.js,和 3D 歌词 / 重力字块 / LAB 场景共用同一套,拍点是同一拍。
+const beatBus = createBeatDetector({
+  getAnalyser: () => player.getAnalyser(),
+  isPlaying: () => playerState.isPlaying,
+})
+const BEAT_TICK = 33
+let beatTimer = 0
+
+function tickBeat() {
+  if (!pageActive || document.hidden) return
+  const s = beatBus.update(BEAT_TICK / 1000)
+  const el = rootRef.value
+  if (!el) return
+  // 只写两个自定义属性,元素少、无布局,开销可以忽略
+  el.style.setProperty('--beat', s.beat.toFixed(3))
+  el.style.setProperty('--bass', s.levels.bass.toFixed(3))
+}
+function startBeatBus() {
+  if (beatTimer) return
+  beatTimer = window.setInterval(tickBeat, BEAT_TICK)
+}
+function stopBeatBus() {
+  if (beatTimer) clearInterval(beatTimer)
+  beatTimer = 0
+  const el = rootRef.value
+  if (el) {
+    el.style.setProperty('--beat', '0')
+    el.style.setProperty('--bass', '0')
+  }
+}
 
 // ── 屏幕常亮 ────────────────────────────────────────────────
 // 沉浸播放本来就是「盯着画面听」的场景，播放时默认不熄屏；暂停/切走立刻放锁。
@@ -864,10 +900,10 @@ function ensureActiveRenderer() {
 
 // ── 随机模式的节奏采样 ──────────────────────────────────────
 // 切歌瞬间拿不到新歌的节奏(频谱还是上一首的尾巴),所以 random 不立刻抽:
-// 先沿用当前特效,等检测器攒够 ~6 拍(约 3 秒,前奏刚好)再按快/慢歌挑池;
+// 先沿用当前特效,等检测器攒够拍子(约 3 秒,前奏刚好)再按快/慢歌挑池;
 // 纯器乐/静音段等不到就 8 秒后走安全池兜底,不会卡着不换。
-// 采样器只在 random 模式存在,120ms 一次,暂停/切页时跳过。
-const tempoDetector = createTempoDetector({ getAnalyser: () => player.getAnalyser() })
+// 采样直接读页面级 beatBus(它本来就在 30fps 跑),不再为这里单开一个检测器 ——
+// 以前那套独立采样器阈值和别处不同,同一首歌能得出两个结论。
 let tempoTimer = 0
 let tempoWaitMs = 0
 
@@ -877,15 +913,16 @@ function clearTempoSampling() {
 }
 function startTempoSampling() {
   clearTempoSampling()
-  tempoDetector.reset()
+  beatBus.reset()   // 清掉上一首的拍点历史与累计拍数
   tempoWaitMs = 0
   tempoTimer = window.setInterval(() => {
     if (!pageActive || document.hidden || lyricStyleId.value !== RANDOM_STYLE_ID) return
     if (!playerState.isPlaying) return
     tempoWaitMs += 120
-    const s = tempoDetector.sample(0.12)
-    if (s.tempo && s.beats >= 6) {
-      applyLyricStyle(RANDOM_STYLE_ID, { persist: false, tempo: s.tempo })
+    const { bpm, confidence, beats } = beatBus.state
+    const tempo = classifyTempo(bpm, confidence)
+    if (tempo && beats >= 8) {
+      applyLyricStyle(RANDOM_STYLE_ID, { persist: false, tempo })
       clearTempoSampling()
     } else if (tempoWaitMs > 8000) {
       // 检测不到稳定拍子(器乐/空档):用安全池兜底,至少避开难读的三种
@@ -1199,10 +1236,14 @@ function onVisibility() {
   if (source.value === 'open') {
     if (hidden) milk?.stop()
     else if (milk && pageActive) milk.start()
+    if (hidden) stopBeatBus()
+    else startBeatBus()
     return
   }
   if (hidden) engine?.stop()
   else engine?.start()
+  if (hidden) stopBeatBus()
+  else startBeatBus()
   syncWake()
 }
 
@@ -1212,6 +1253,7 @@ onMounted(() => {
   setupResizeObserver()
   if (lyricFxOn.value) ensureActiveRenderer()
   player.attachAnalyser?.()
+  startBeatBus()
   bumpUi()
   syncWake()
   // 上次就停在 random 模式:首屏已有歌就直接开始按节奏挑,不等下次切歌
@@ -1235,6 +1277,7 @@ onActivated(() => {
   } else engine?.start()
   if (lyricFxOn.value) ensureActiveRenderer()
   player.attachAnalyser?.()
+  startBeatBus()
   if (track.value?.id && lyricStyleId.value === RANDOM_STYLE_ID) startTempoSampling()
   window.addEventListener('keydown', onKeydown)
   if (djOpen.value) dj.attach()
@@ -1246,6 +1289,7 @@ onDeactivated(() => {
   syncWake()
   window.removeEventListener('keydown', onKeydown)
   clearTempoSampling()
+  stopBeatBus()
   engine?.stop()
   milk?.stop()
   lyricFx?.stop()
@@ -1261,6 +1305,7 @@ onBeforeUnmount(() => {
   clearTimeout(noteTapTimer)
   clearAuto()
   clearTempoSampling()
+  stopBeatBus()
   window.removeEventListener('resize', onResizeWindow)
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
@@ -1295,6 +1340,9 @@ onBeforeUnmount(() => {
   outline: none;
   user-select: none;
   -webkit-user-select: none;
+  /* 页面级节拍变量:JS 每 33ms 写一次,没播放/没频谱时是 0 */
+  --beat: 0;
+  --bass: 0;
   font-family: 'Inter', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 .viz-root.ui-idle { cursor: none; }
@@ -1523,6 +1571,10 @@ onBeforeUnmount(() => {
   width: 46px; height: 46px; border-radius: 10px; flex-shrink: 0;
   background-size: cover; background-position: center;
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+  /* 跟着拍点轻轻缩一下:页面级的"跟拍"入口,幅度刻意做小,不抢画面 */
+  transform: scale(calc(1 + var(--beat, 0) * 0.06));
+  transition: transform 0.1s linear;
+  will-change: transform;
 }
 .viz-title {
   margin: 0; font-size: clamp(26px, 3.4vw, 46px); font-weight: 200;
@@ -1533,7 +1585,10 @@ onBeforeUnmount(() => {
 .viz-artist { margin: 8px 0 0; font-size: 12px; letter-spacing: 0.13em; color: rgba(255, 255, 255, 0.45); }
 .viz-lyric {
   margin: 12px 0 0; font-size: 14px; line-height: 1.6; color: color-mix(in srgb, var(--accent) 70%, #ffffff);
-  max-width: 34em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 34em;
+  /* 一句歌词常常超过一行:折两行显示比用省略号吞掉后半句好读 */
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  white-space: normal; overflow: hidden;
   text-shadow: 0 0 22px color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .lyric-fade-enter-active, .lyric-fade-leave-active { transition: opacity 0.35s ease, transform 0.35s ease; }
@@ -1552,7 +1607,8 @@ onBeforeUnmount(() => {
 .viz-bar-fill {
   position: absolute; left: 0; top: 50%; height: 2px; transform: translateY(-50%);
   border-radius: 2px; background: linear-gradient(90deg, var(--accent), #fff);
-  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 70%, transparent);
+  /* 低频能量推辉光,比"每拍闪一下"更耐看,也不会晃眼 */
+  box-shadow: 0 0 calc(8px + var(--bass, 0) * 20px) color-mix(in srgb, var(--accent) 70%, transparent);
 }
 .viz-bar-dot {
   position: absolute; top: 50%; width: 7px; height: 7px; margin-left: -3.5px;
@@ -1584,7 +1640,10 @@ onBeforeUnmount(() => {
 .viz-btn.play {
   width: 54px; height: 54px; margin: 0 6px;
   background: #fff; color: #08090d; border-color: transparent;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45), 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  /* 外层光圈跟着拍点张缩 —— 整页唯一"每拍都动"的元素,负责把节奏感带出画面。
+     只改模糊半径、颜色固定,避免 calc 塞进 color-mix 的百分比(部分浏览器不认) */
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45),
+    0 0 calc(10px + var(--beat, 0) * 30px) color-mix(in srgb, var(--accent) 55%, transparent);
 }
 .viz-btn.play:hover { background: #fff; transform: scale(1.04); box-shadow: 0 10px 34px rgba(0, 0, 0, 0.5), 0 0 26px color-mix(in srgb, var(--accent) 45%, transparent); }
 .viz-badge {
@@ -1681,6 +1740,7 @@ onBeforeUnmount(() => {
 }
 @media (max-height: 520px) {
   .viz-tip { display: none; }
-  .viz-lyric { display: none; }
+  /* 横屏手机高度不够:收成一行小字,别整条藏掉(藏掉就真的"看不到歌词"了) */
+  .viz-lyric { font-size: 11px; line-height: 1.5; margin-top: 6px; -webkit-line-clamp: 1; }
 }
 </style>

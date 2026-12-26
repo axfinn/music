@@ -12,7 +12,8 @@
 // 性能:
 //   · 字块数量按屏宽算,手机上更少;半径/质量按字号定,碰撞 O(n²) 但 n 很小。
 //   · 固定步长积分(1/60),掉帧时最多补 3 步,避免切后台回来物体穿墙。
-//   · 低频/拍点读 analyser 的 0~24 bin,和 lyricTextFx 一样的轻量采样。
+//   · 低频/拍点用 beat.js 的共享检测器,和 LAB 场景、3D 歌词同步(以前是
+//     「bass > 0.34 就每 0.28s 炸一次」的定频伪节拍,慢歌也在狂炸)。
 //
 // 观感约定(2026-11-20 重做):
 //   原来重力 1180 + 地面贴底 + 摩擦锁死,字块几秒就全躺在一行,操作时啥也看不见。
@@ -25,6 +26,8 @@
 //   目标是按字序排成一行(HOME_X/HOME_Y):拍点上照样被顶飞、照样碰撞、照样能用鼠标推开,
 //   但冲量过去后几秒内会自己飘回字位 —— 静止时句子读得出来,动起来还是弹力舞池。
 //   重力保留做"坠感",但由弹簧平衡在中上部,不再一路砸到底。
+
+import { createBeatDetector } from './beat.js'
 
 const FONT_STACK = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
 const GRAVITY = 620           // px/s²（留坠感,由归位弹簧平衡在中上部,不再堆底）
@@ -137,28 +140,8 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
   }
 
   // ── 频谱 / 拍点 ──
-  let bins = null
-  let lastBass = -1
-  let beatCooldown = 0
-  let synthPhase = 0
-  function readBass(dt) {
-    const an = getAnalyser?.()
-    let bass = -1
-    if (an) {
-      if (!bins || bins.length !== an.frequencyBinCount) bins = new Uint8Array(an.frequencyBinCount)
-      an.getByteFrequencyData(bins)
-      const end = Math.min(bins.length, 24)
-      let sum = 0
-      for (let i = 1; i < end; i++) sum += bins[i]
-      bass = sum / Math.max(1, end - 1) / 255
-      if (bass <= 0.004) bass = -1
-    }
-    if (bass < 0) {
-      synthPhase += dt * (96 / 60)
-      bass = isPlaying() ? 0.24 + Math.pow(1 - (synthPhase % 1), 2.6) * 0.5 : 0.08
-    }
-    return Math.min(1, bass)
-  }
+  // 全部交给 beat.js:同一帧频谱、同一套判据,和 LAB 场景 / 3D 歌词同一时刻命中同一拍。
+  const detector = createBeatDetector({ getAnalyser, isPlaying })
 
   // ── 指针推开 ──
   const pointer = { x: -9999, y: -9999, on: false }
@@ -181,8 +164,9 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
       const homeK = HOME_K * (beat > 0.3 ? 0.35 : 1)
       b.vx += (b.hx - b.x) * homeK * dt
       b.vy += (b.hy - b.y) * homeK * dt
-      // 角度也归位:拍点上还能翻,过后慢慢转正,字才不会一直歪着读不出
-      b.va -= b.angle * homeK * 0.6 * dt
+      // 角度也归位:拍点上还能翻,过后慢慢转正,字才不会一直歪着读不出。
+      // 2026-11-24:系数 0.6→0.9,转正更快一点。
+      b.va -= b.angle * homeK * 0.9 * dt
       // 缓慢变化的对流气流：字块像浮在热气流里，有升有降，永远不会有"全体躺平"的时刻。
       // 相位按各自位置错开，相邻字块受力不同才不会像一堵墙齐步走。
       const flow = Math.sin(flowT * 0.9 + b.x * 0.006) * Math.cos(flowT * 0.57 + b.y * 0.004)
@@ -190,6 +174,10 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
       b.vx += Math.sin(flowT * 0.63 + b.y * 0.009) * 62 * dt
       b.vx *= AIR
       b.vy *= AIR
+      // 2026-11-24:角速度加直接阻尼 + 上限。原来 va 只靠角度归位间接衰减、
+      // 每拍冲量又随机累加,字块会一直高速翻滚,看着晕、字也读不出。
+      b.va *= 0.985
+      b.va = Math.max(-2.4, Math.min(2.4, b.va))
       b.x += b.vx * dt
       b.y += b.vy * dt
       b.angle += b.va * dt
@@ -200,7 +188,8 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
         const power = (170 + bass * 360) * beat * (0.55 + Math.random() * 0.9)
         b.vy -= power
         b.vx += (Math.random() - 0.5) * power * 0.85
-        b.va += (Math.random() - 0.5) * 4.5
+        // 自转冲量 4.5→2.4(±2.25→±1.2 rad/s),配合上面的阻尼不再翻成陀螺
+        b.va += (Math.random() - 0.5) * 2.4
       }
 
       // 鼠标推开:半径内的字块受一个反向冲量
@@ -281,8 +270,8 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
         a.vy -= imp * ny
         b.vx += imp * nx
         b.vy += imp * ny
-        a.va -= imp * 0.004
-        b.va += imp * 0.004
+        a.va -= imp * 0.0025
+        b.va += imp * 0.0025
       }
     }
   }
@@ -316,14 +305,12 @@ export function createPhysicsFx({ container, getAnalyser, isPlaying = () => fals
     const dt = last ? Math.min((now - last) / 1000, 0.05) : FIXED_DT
     last = now
     flowT += dt
-    const bass = readBass(dt)
-
-    beatCooldown = Math.max(0, beatCooldown - dt)
-    let beat = 0
-    if (beatCooldown === 0 && bass > 0.34 && isPlaying()) {
-      beat = bass
-      beatCooldown = 0.28
-    }
+    const s = detector.update(dt)
+    const bass = s.levels.bass
+    // 冲量只在命中那一帧给(和原来的语义一致):给脉冲值会让固定步长循环
+    // 连续几个子步都施力,整句字块会被打到屏幕外。
+    // 力度随低频走(0.6~1),和旧版 beat=bass(约 0.7)的观感对齐,不会突然变猛。
+    const beat = s.hit && isPlaying() ? Math.min(1, 0.6 + bass * 0.4) : 0
 
     // 固定步长积分,最多补 3 步,防止掉帧/切后台回来穿墙
     acc += dt
