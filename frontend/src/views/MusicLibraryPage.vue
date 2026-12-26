@@ -247,8 +247,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', playback.handleKeydo
 }
 @media (max-width: 1080px) {
   .ml-shell { grid-template-columns: 150px minmax(0, 1fr); }
-  /* 平板宽度下不显示右侧大面板，隐藏规则放在 NowPlayingPanel 自己的样式里，
-     否则父组件的 display:none 会连带把手机端的固定迷你播放条一起藏掉。 */
+  /* 平板宽度下不显示右侧大面板，播放控制改由 NowPlayingPanel 自己的
+     固定底部栏承担；隐藏/显示的规则都留在组件内部，避免父级的 display
+     规则连手机迷你条一起误伤。 */
+}
+/* 769~1080 的底部控制栏是 fixed 的，正文要在底部给它留出位置，
+   否则列表滚到底时最后几行会被条子盖住。 */
+@media (min-width: 769px) and (max-width: 1080px) {
+  .ml-shell { padding-bottom: calc(104px + var(--player-bar-h, 0px)); }
 }
 @media (max-width: 768px) {
   .ml-shell {

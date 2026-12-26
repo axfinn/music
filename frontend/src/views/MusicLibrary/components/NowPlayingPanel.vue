@@ -263,10 +263,64 @@ function openQueue() { lyrics.openDrawer(currentTrack.value || nowPlaying.value,
   .np { padding: 12px; gap: 7px; }
   .np-art { width: min(100%, 150px); }
 }
-/* 平板（769~1080）不显示右侧播放面板；移动端改用下面的固定迷你条。
-   隐藏规则放在组件内部，避免父级 .ml-shell 的 display 规则误伤迷你条。 */
+/* 中等宽度（769~1080）：正方形显示器、iPad 竖屏、半屏窗口都落在这里。
+   以前这一段直接 display:none，而底部迷你条只对 ≤768 生效，结果是整个区间
+   既没有右侧面板也没有底部控制栏——播放、暂停、队列全都摸不到。
+   现在改成一条居中的固定底部控制栏，功能对齐手机迷你条，但宽度更充裕，
+   所以随机/循环/倍速、歌词与队列入口都保留，不必像手机上那样砍掉。 */
 @media (min-width: 769px) and (max-width: 1080px) {
-  .np { display: none; }
+  .np {
+    position: fixed;
+    /* 覆盖桌面 sticky 的 top；fixed 下 top/bottom 同时存在会把底栏顶飞 */
+    top: auto;
+    left: 50%;
+    right: auto;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    width: min(calc(100vw - 40px), 880px);
+    z-index: 40;
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr) auto auto;
+    grid-template-areas: "art meta controls actions";
+    align-items: center;
+    gap: 14px;
+    max-height: none;
+    padding: 10px 14px 16px;
+    border-radius: 18px;
+    background: var(--ml-elevated);
+    box-shadow: var(--ml-shadow-lg);
+  }
+  /* 空态没有可操作的控件，首页本身就有「播放全部」，留空条只会挡内容 */
+  .np--idle { display: none; }
+  .np-head, .np-volume, .np-meta-actions { display: none; }
+
+  .np-art { grid-area: art; width: 46px; }
+  .np-art :deep(.size-xl) { border-radius: 10px; box-shadow: none; }
+  .np-art :deep(.size-xl .art-letter) { font-size: 24px; }
+  .np-art :deep(.size-xl .art-note) { font-size: 10px; }
+  .np-art :deep(.art-play) { display: none; }
+  .np-title-row .ml-tag { display: none; }
+  .np-meta { grid-area: meta; text-align: left; min-width: 0; }
+  .np-title-row { justify-content: flex-start; min-width: 0; }
+  .np-meta h2 { font-size: 15px; max-width: none; min-width: 0; }
+  .np-meta p { margin: 2px 0 0; font-size: 12px; }
+
+  /* 进度条贴着底栏下沿，整条可点按拖动；时间文字让位给完整控件 */
+  .np-progress { position: absolute; left: 14px; right: 14px; bottom: 5px; height: 4px; gap: 0; }
+  .np-time { display: none; }
+  .np-bar { height: 4px; }
+  .np-bar-track { height: 3px; }
+  .np-bar-tip { bottom: 12px; }
+
+  .np-controls { grid-area: controls; gap: 4px; }
+  .np-controls .ml-icon-btn { width: 34px; height: 34px; }
+  /* 倍速是胶囊形，别被圆形图标的尺寸规则压扁 */
+  .np-controls .np-rate { width: auto; min-width: 34px; padding: 0 7px; }
+  .np-play { width: 42px; height: 42px; margin: 0 3px; box-shadow: none; }
+
+  /* 队列入口是关键：这一段必须能打开播放列表，所以按钮带文字、不折叠成图标 */
+  .np-actions { grid-area: actions; display: flex; gap: 6px; padding: 0; border: 0; }
+  .np-act { flex: none; width: auto; height: 34px; padding: 0 12px; font-size: 12px; }
 }
 
 @media (max-width: 768px) {

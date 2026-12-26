@@ -1,21 +1,45 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { VideoPlay, VideoPause, Headset, Star, Clock, MagicStick, UploadFilled } from '@element-plus/icons-vue'
 import { useMusicContext } from '../context.js'
 import CoverArt from './CoverArt.vue'
 import { fmtDurationHuman, fmtCount, fmtTime } from '../utils/format.js'
+import { getTimePeriod, greetingFor, periodConfig, recommendPlaylists } from '../utils/time.js'
 
-const { store, playback, upload, isAdmin } = useMusicContext()
+const { store, playback, upload, isAdmin, playlists } = useMusicContext()
 const { insights, tracks, loading } = store
 const { state, nowPlaying, hasPlayback } = playback
+const { publicItems, loading: playlistsLoading } = playlists
 
-const greeting = computed(() => {
-  const h = new Date().getHours()
-  if (h < 6) return '夜深了'
-  if (h < 12) return '早上好'
-  if (h < 18) return '下午好'
-  return '晚上好'
-})
+// 每分钟校准一次：页面开着跨过时段边界时推荐也会自己换。
+const now = ref(new Date())
+let clockTimer
+onMounted(() => { clockTimer = setInterval(() => { now.value = new Date() }, 60_000) })
+onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
+
+const greeting = computed(() => greetingFor(now.value))
+const period = computed(() => getTimePeriod(now.value))
+const periodInfo = computed(() => periodConfig(period.value))
+
+// 卡片视图模型一次算好：模板里不再为每张卡反复构建整库 Map。
+const recommended = computed(() => recommendPlaylists(period.value, publicItems.value, 4).map(p => {
+  const list = playlists.tracksOf(p)
+  return {
+    p,
+    firstTrack: list[0] || null,
+    count: list.length || Number(p.track_count) || 0,
+    duration: list.reduce((s, t) => s + (Number(t.duration_sec) || 0), 0),
+  }
+}))
+
+function playPlaylist(p) {
+  const list = playlists.tracksOf(p)
+  if (list.length) playback.playTracks(list)
+}
+function openPlaylist(p) {
+  playlists.select(p.id)
+  store.setSection('playlists')
+}
 
 const heroTrack = computed(() => {
   if (nowPlaying.value) return store.tracks.value.find(t => t.id === nowPlaying.value.id) || nowPlaying.value
@@ -83,6 +107,45 @@ const quickActions = computed(() => [
         <span class="quick-arrow">→</span>
       </button>
     </div>
+
+    <!-- 按时段推荐歌单 -->
+    <section v-if="recommended.length || playlistsLoading" class="shelf recommend">
+      <div class="recommend-head">
+        <h3 class="ml-section-title">
+          此刻适合听
+          <small class="period-tag">
+            <span>{{ periodInfo.label }}</span><span class="period-title"> · {{ periodInfo.title }}</span>
+          </small>
+        </h3>
+        <button class="ml-btn ghost" @click="store.setSection('playlists')">全部歌单 →</button>
+      </div>
+      <p class="recommend-hint">{{ periodInfo.hint }}</p>
+      <div v-if="playlistsLoading && !recommended.length" class="recommend-row">
+        <div v-for="n in 4" :key="n" class="rec-card ml-skeleton" />
+      </div>
+      <div v-else class="recommend-row ml-scroll">
+        <article
+          v-for="(card, i) in recommended" :key="card.p.id"
+          class="rec-card ml-card" role="button" tabindex="0"
+          :aria-label="`打开歌单 ${card.p.name}`"
+          :style="{ animationDelay: `${i * 50}ms` }"
+          @click="openPlaylist(card.p)" @keydown.enter="openPlaylist(card.p)"
+        >
+          <div class="rec-cover">
+            <CoverArt
+              :track="card.firstTrack" :seed="card.p.id" size="xl" overlay
+              @play="playPlaylist(card.p)"
+            />
+            <span class="rec-count">{{ card.count }} 首</span>
+          </div>
+          <strong class="rec-title" :title="card.p.name">{{ card.p.name }}</strong>
+          <span class="rec-sub">{{ fmtDurationHuman(card.duration) }}</span>
+          <button class="rec-play" @click.stop="playPlaylist(card.p)">
+            <el-icon :size="13"><VideoPlay /></el-icon> 播放全部
+          </button>
+        </article>
+      </div>
+    </section>
 
     <!-- 最近添加 -->
     <section class="shelf">
@@ -185,6 +248,37 @@ const quickActions = computed(() => [
 .quick-text small { font-size: 11px; color: var(--ml-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quick-arrow { margin-left: auto; color: var(--ml-text-3); font-size: 15px; }
 
+/* 时段推荐：卡片宽度与「最近添加」错开一档，两排滚动条不会看起来像复制粘贴 */
+.recommend-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.recommend-head h3 { margin-bottom: 0; }
+.recommend-head .ml-btn { height: 30px; flex-shrink: 0; }
+.period-tag { font-weight: 600; color: var(--ml-accent); }
+.recommend-hint { margin: 4px 0 12px; font-size: 12px; color: var(--ml-text-3); }
+.recommend-row { display: flex; gap: 14px; overflow-x: auto; padding: 2px 2px 12px; scrollbar-width: thin; }
+.rec-card {
+  flex: 0 0 168px; display: flex; flex-direction: column; gap: 5px;
+  padding: 8px; cursor: pointer; animation: ml-fade-up 0.45s ease both;
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.rec-card:hover { transform: translateY(-3px); border-color: var(--ml-accent); }
+.rec-card.ml-skeleton { min-height: 250px; }
+.rec-cover { position: relative; }
+.rec-count {
+  position: absolute; top: 8px; right: 8px; padding: 2px 7px;
+  border-radius: 7px; background: rgba(8, 10, 16, 0.6);
+  color: #fff; font-size: 10px; pointer-events: none;
+}
+.rec-title { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rec-sub { font-size: 11px; color: var(--ml-text-3); }
+.rec-play {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 28px; margin-top: 3px; padding: 0 8px;
+  border: 1px solid var(--ml-line); border-radius: 8px;
+  background: var(--ml-surface-2); color: var(--ml-text-2);
+  font-size: 11px; cursor: pointer;
+}
+.rec-play:hover { color: var(--ml-accent); border-color: var(--ml-accent); }
+
 .shelf h3, .rank h3, .loved h3 { margin-bottom: 12px; }
 .shelf-row { display: flex; gap: 14px; overflow-x: auto; padding: 2px 2px 12px; scrollbar-width: thin; }
 .shelf-card {
@@ -230,6 +324,9 @@ const quickActions = computed(() => [
   .quick-grid { gap: 8px; }
   .quick { padding: 9px; }
   .quick-arrow { display: none; }
+  .period-title { display: none; }
+  .recommend-head .ml-btn { height: 28px; padding: 0 9px; font-size: 11px; }
+  .rec-card { flex-basis: 132px; padding: 6px; }
   .shelf-card { flex-basis: 116px; }
   /* 排行榜里是 nowrap 长歌名，min-content 会把单列 grid 轨道撑到 700px，
      造成整页横向溢出（手机上能左右拖动）。用 minmax(0,1fr) + min-width:0 压回去。 */
@@ -266,6 +363,14 @@ const quickActions = computed(() => [
   .quick-text strong { font-size: 15px; }
   .quick-text small { font-size: 12px; }
   .quick-arrow { font-size: 17px; }
+
+  .recommend-row {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 20px; overflow: visible; padding: 2px 2px 6px;
+  }
+  .rec-card { flex-basis: auto; min-width: 0; padding: 12px; }
+  .rec-title { font-size: 14px; }
+  .rec-sub { font-size: 12px; }
 
   .shelf-row {
     display: grid;
@@ -307,5 +412,6 @@ const quickActions = computed(() => [
   .quick { gap: 12px; padding: 13px 14px; }
   .quick-icon { width: 40px; height: 40px; }
   .quick-arrow { display: none; }
+  .recommend-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>
